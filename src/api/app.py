@@ -46,6 +46,8 @@ class DashboardState:
         self._lock = threading.Lock()
         self._subscribers: List[asyncio.Queue] = []
         self._sub_lock = threading.Lock()
+        self._games: List[Dict[str, Any]] = []
+        self._games_lock = threading.Lock()
 
     def push_update(self, data: Dict[str, Any]) -> None:
         """Called from the sync MCTS thread to update state and notify SSE clients."""
@@ -138,6 +140,18 @@ class DashboardState:
         self._init_tunable()
         with self._tunable_lock:
             return list(self._tunable_log)
+
+    def add_games(self, game_results: List[Dict[str, Any]]) -> None:
+        """Append game results (with PGN) to the stored games list."""
+        with self._games_lock:
+            for gr in game_results:
+                if gr.get("pgn"):
+                    self._games.append(gr)
+
+    def get_games(self) -> List[Dict[str, Any]]:
+        """Return all stored game results."""
+        with self._games_lock:
+            return list(self._games)
 
 
 # Singleton instance
@@ -234,6 +248,15 @@ if _HAS_DEPS:
         """Return current tuning recommendations."""
         snap = dashboard_state.get_snapshot()
         return JSONResponse(snap.get("tuning_advice", []))
+
+    @app.get("/api/games")
+    async def api_games():
+        """Return all recorded game PGNs."""
+        return JSONResponse(dashboard_state.get_games())
+
+    @app.get("/games", response_class=HTMLResponse)
+    async def games_page():
+        return HTMLResponse(content=_GAMES_VIEWER_HTML)
 
     @app.get("/status")
     async def get_status():
@@ -356,6 +379,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   <h1>Carlo MCTS Dashboard</h1>
   <div>
     <a href="/tree" class="nav-link">Tree View</a>
+    <a href="/games" class="nav-link">Games</a>
   </div>
   <span class="conn-status">
     <span id="connDot" class="status-dot idle"></span>
@@ -598,6 +622,346 @@ connect();
 
 
 # ---------------------------------------------------------------------------
+# Games viewer page (chessboard.js)
+# ---------------------------------------------------------------------------
+
+_GAMES_VIEWER_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Carlo - Game Viewer</title>
+<link rel="stylesheet"
+  href="https://unpkg.com/@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css">
+<style>
+  :root {
+    --bg: #0f1117; --surface: #1a1d27; --border: #2a2d3a;
+    --text: #e1e4ed; --muted: #8b8fa3; --accent: #6c8cff;
+    --green: #4ade80; --red: #f87171; --yellow: #fbbf24;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+    background: var(--bg); color: var(--text);
+    min-height: 100vh;
+  }
+  .top-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 16px; border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .top-bar h1 { font-size: 1.1rem; font-weight: 600; }
+  .nav-link { color: var(--accent); text-decoration: none; font-size: 0.85rem; margin-left: 16px; }
+  .nav-link:hover { text-decoration: underline; }
+  .container {
+    max-width: 1100px; margin: 0 auto; padding: 1rem;
+    display: flex; gap: 1.5rem; flex-wrap: wrap; justify-content: center;
+  }
+  .board-panel { flex: 0 0 auto; }
+  #board { width: 480px; }
+  .side-panel {
+    flex: 1 1 300px; max-width: 420px;
+    display: flex; flex-direction: column; gap: 0.75rem;
+  }
+  .controls {
+    display: flex; gap: 0.5rem; justify-content: center;
+    margin-top: 0.75rem; flex-wrap: wrap;
+  }
+  .controls button {
+    background: var(--surface); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 0.5rem 1rem; cursor: pointer; font-size: 1rem;
+    transition: background 0.15s;
+  }
+  .controls button:hover { background: #0f3460; }
+  .controls button.active { background: var(--red); border-color: var(--red); }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 0.75rem; font-size: 0.85rem; line-height: 1.5;
+  }
+  .card .label { color: var(--muted); }
+  .card .value { color: #fff; font-weight: 600; }
+  .move-list {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 0.75rem;
+    flex: 1 1 0; overflow-y: auto; max-height: 320px;
+    font-size: 0.85rem; line-height: 1.8;
+  }
+  .move-list .move-number { color: #666; margin-right: 0.25rem; }
+  .move-list .move {
+    cursor: pointer; padding: 0.1rem 0.35rem; border-radius: 3px;
+    transition: background 0.1s;
+  }
+  .move-list .move:hover { background: #0f3460; }
+  .move-list .move.current { background: var(--red); color: #fff; }
+  .game-select-wrap { }
+  .game-select-wrap select {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 4px;
+    padding: 0.5rem; font-size: 0.82rem; font-family: inherit;
+  }
+  .status-bar {
+    text-align: center; font-size: 0.9rem; padding: 0.25rem;
+    color: #ccc; min-height: 1.5em;
+  }
+  .game-count { font-size: 0.8rem; color: var(--muted); text-align: center; }
+  @media (max-width: 700px) {
+    #board { width: 95vw; }
+    .side-panel { max-width: 95vw; }
+  }
+</style>
+</head>
+<body>
+
+<div class="top-bar">
+  <h1>Carlo - Game Viewer</h1>
+  <div>
+    <a href="/" class="nav-link">Dashboard</a>
+    <a href="/tree" class="nav-link">Tree View</a>
+  </div>
+</div>
+
+<div class="container">
+  <div class="board-panel">
+    <div id="board"></div>
+    <div class="controls">
+      <button id="btn-start" title="Go to start">&#x23EE;</button>
+      <button id="btn-prev" title="Previous move">&#x25C0;</button>
+      <button id="btn-play" title="Auto-play">&#x25B6;</button>
+      <button id="btn-next" title="Next move">&#x25B6;&#x258F;</button>
+      <button id="btn-end" title="Go to end">&#x23ED;</button>
+      <button id="btn-flip" title="Flip board">&#x21C5;</button>
+    </div>
+    <div class="status-bar" id="status">No games yet</div>
+  </div>
+
+  <div class="side-panel">
+    <div class="game-select-wrap">
+      <select id="game-select"><option value="">-- no games yet --</option></select>
+    </div>
+    <div class="game-count" id="game-count"></div>
+
+    <div class="card" id="game-info">
+      <div><span class="label">White: </span><span class="value" id="info-white">-</span></div>
+      <div><span class="label">Black: </span><span class="value" id="info-black">-</span></div>
+      <div><span class="label">Result: </span><span class="value" id="info-result">-</span></div>
+      <div><span class="label">Termination: </span><span class="value" id="info-term">-</span></div>
+      <div><span class="label">Moves: </span><span class="value" id="info-moves">-</span></div>
+    </div>
+
+    <div class="move-list" id="move-list"></div>
+  </div>
+</div>
+
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+<script src="https://unpkg.com/@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script>
+(function() {
+  'use strict';
+
+  var games = [];
+  var currentGame = null;
+  var moveIndex = -1;
+  var autoplayTimer = null;
+  var orientation = 'white';
+  var knownCount = 0;
+
+  var board = Chessboard('board', {
+    position: 'start',
+    pieceTheme: 'https://unpkg.com/@chrisoakman/chessboardjs@1.0.0/dist/img/chesspieces/wikipedia/{piece}.png',
+    appearSpeed: 150, moveSpeed: 150,
+  });
+
+  function parsePGN(pgnStr) {
+    var chess = new Chess();
+    var headers = {};
+    var headerRegex = /\[(\w+)\s+"([^"]*)"\]/g;
+    var m;
+    while ((m = headerRegex.exec(pgnStr)) !== null) headers[m[1]] = m[2];
+    chess.load_pgn(pgnStr);
+    var history = chess.history({ verbose: true });
+    chess.reset();
+    if (headers.FEN) chess.load(headers.FEN);
+    var startFen = chess.fen();
+    var moves = [];
+    for (var j = 0; j < history.length; j++) {
+      var h = history[j];
+      chess.move(h.san);
+      moves.push({ san: h.san, fen: chess.fen(), color: h.color });
+    }
+    return { headers: headers, moves: moves, startFen: startFen, pgn: pgnStr };
+  }
+
+  function loadGame(game) {
+    stopAutoplay();
+    currentGame = game;
+    moveIndex = -1;
+    board.position(game.startFen, false);
+    renderMoveList();
+    updateInfo();
+    updateStatus();
+  }
+
+  function goToMove(idx) {
+    if (!currentGame) return;
+    idx = Math.max(-1, Math.min(idx, currentGame.moves.length - 1));
+    moveIndex = idx;
+    board.position(idx === -1 ? currentGame.startFen : currentGame.moves[idx].fen);
+    highlightCurrentMove();
+    updateStatus();
+  }
+
+  function renderMoveList() {
+    var el = document.getElementById('move-list');
+    if (!currentGame) { el.innerHTML = ''; return; }
+    var html = '';
+    for (var i = 0; i < currentGame.moves.length; i++) {
+      var mv = currentGame.moves[i];
+      if (mv.color === 'w') {
+        html += '<span class="move-number">' + (Math.floor(i/2)+1) + '.</span>';
+      }
+      html += '<span class="move" data-idx="' + i + '">' + mv.san + '</span> ';
+      if (mv.color === 'b') html += ' ';
+    }
+    el.innerHTML = html;
+    el.querySelectorAll('.move').forEach(function(span) {
+      span.addEventListener('click', function() { goToMove(parseInt(this.dataset.idx)); });
+    });
+  }
+
+  function highlightCurrentMove() {
+    document.querySelectorAll('.move-list .move').forEach(function(el) { el.classList.remove('current'); });
+    if (moveIndex >= 0) {
+      var el = document.querySelector('.move[data-idx="' + moveIndex + '"]');
+      if (el) { el.classList.add('current'); el.scrollIntoView({ block: 'nearest' }); }
+    }
+  }
+
+  function updateInfo() {
+    if (!currentGame) return;
+    var h = currentGame.headers;
+    document.getElementById('info-white').textContent = h.White || '-';
+    document.getElementById('info-black').textContent = h.Black || '-';
+    document.getElementById('info-result').textContent = h.Result || '-';
+    document.getElementById('info-term').textContent = h.Termination || '-';
+    document.getElementById('info-moves').textContent = currentGame.moves.length;
+  }
+
+  function updateStatus() {
+    var el = document.getElementById('status');
+    if (!currentGame) { el.textContent = 'No games yet'; return; }
+    if (moveIndex === -1) el.textContent = 'Starting position';
+    else if (moveIndex === currentGame.moves.length - 1)
+      el.textContent = 'Game over \u2013 ' + (currentGame.headers.Result || '?');
+    else {
+      var mv = currentGame.moves[moveIndex];
+      el.textContent = 'Move ' + (Math.floor(moveIndex/2)+1) + (mv.color==='w'?'':'...') + ' ' + mv.san;
+    }
+  }
+
+  function stopAutoplay() {
+    if (autoplayTimer) { clearInterval(autoplayTimer); autoplayTimer = null; }
+    document.getElementById('btn-play').classList.remove('active');
+    document.getElementById('btn-play').innerHTML = '&#x25B6;';
+  }
+
+  function toggleAutoplay() {
+    if (autoplayTimer) { stopAutoplay(); return; }
+    if (!currentGame) return;
+    document.getElementById('btn-play').classList.add('active');
+    document.getElementById('btn-play').innerHTML = '&#x23F8;';
+    autoplayTimer = setInterval(function() {
+      if (moveIndex >= currentGame.moves.length - 1) { stopAutoplay(); return; }
+      goToMove(moveIndex + 1);
+    }, 800);
+  }
+
+  document.getElementById('btn-start').addEventListener('click', function() { goToMove(-1); });
+  document.getElementById('btn-prev').addEventListener('click', function() { goToMove(moveIndex - 1); });
+  document.getElementById('btn-next').addEventListener('click', function() { goToMove(moveIndex + 1); });
+  document.getElementById('btn-end').addEventListener('click', function() {
+    if (currentGame) goToMove(currentGame.moves.length - 1);
+  });
+  document.getElementById('btn-play').addEventListener('click', toggleAutoplay);
+  document.getElementById('btn-flip').addEventListener('click', function() {
+    orientation = orientation === 'white' ? 'black' : 'white';
+    board.orientation(orientation);
+  });
+
+  document.addEventListener('keydown', function(e) {
+    if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); goToMove(moveIndex - 1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); goToMove(moveIndex + 1); }
+    else if (e.key === 'Home') { e.preventDefault(); goToMove(-1); }
+    else if (e.key === 'End' && currentGame) { e.preventDefault(); goToMove(currentGame.moves.length - 1); }
+    else if (e.key === ' ') { e.preventDefault(); toggleAutoplay(); }
+  });
+
+  document.getElementById('game-select').addEventListener('change', function(e) {
+    var idx = parseInt(e.target.value);
+    if (!isNaN(idx) && games[idx]) loadGame(games[idx]);
+  });
+
+  function rebuildSelect() {
+    var select = document.getElementById('game-select');
+    select.innerHTML = '';
+    if (games.length === 0) {
+      select.innerHTML = '<option value="">-- no games yet --</option>';
+      return;
+    }
+    games.forEach(function(g, i) {
+      var w = g.headers.White || '?';
+      var b = g.headers.Black || '?';
+      var r = g.headers.Result || '?';
+      var opt = document.createElement('option');
+      opt.value = i;
+      opt.textContent = 'Game ' + (i+1) + ': ' + w.substring(0,10) + ' vs ' + b.substring(0,10) + ' (' + r + ') \u2013 ' + g.moves.length + ' moves';
+      select.appendChild(opt);
+    });
+    document.getElementById('game-count').textContent = games.length + ' game(s) recorded';
+  }
+
+  function loadGamesFromAPI(data) {
+    var newGames = [];
+    for (var i = knownCount; i < data.length; i++) {
+      var item = data[i];
+      var pgnStr = typeof item === 'string' ? item : item.pgn;
+      if (!pgnStr) continue;
+      try {
+        var g = parsePGN(pgnStr);
+        if (g.moves.length > 0) newGames.push(g);
+      } catch(e) { console.warn('PGN parse error:', e); }
+    }
+    if (newGames.length > 0) {
+      games = games.concat(newGames);
+      knownCount = data.length;
+      rebuildSelect();
+      if (games.length === newGames.length) {
+        document.getElementById('game-select').value = 0;
+        loadGame(games[0]);
+      }
+    }
+  }
+
+  function fetchGames() {
+    fetch('/api/games')
+      .then(function(r) { return r.json(); })
+      .then(function(data) { if (Array.isArray(data)) loadGamesFromAPI(data); })
+      .catch(function() {});
+  }
+
+  fetchGames();
+  setInterval(fetchGames, 5000);
+
+  $(window).on('resize', board.resize);
+})();
+</script>
+</body>
+</html>
+"""
+
+# ---------------------------------------------------------------------------
 # Tree visualization page (D3.js)
 # ---------------------------------------------------------------------------
 
@@ -801,6 +1165,7 @@ _TREE_VIEW_HTML = r"""<!DOCTYPE html>
   <div>
     <span id="iterInfo" style="font-size:0.8rem;color:var(--muted);margin-right:16px"></span>
     <a href="/" class="nav-link">Dashboard</a>
+    <a href="/games" class="nav-link">Games</a>
   </div>
 </div>
 

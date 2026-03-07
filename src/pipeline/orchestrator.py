@@ -34,6 +34,7 @@ from ..mcts.runner import MCTSRunner
 from ..pipeline.evaluator import ParallelEvaluator
 from ..viz import elo_trajectory_data
 from ..api.tuning_advisor import compute_advice
+from ..api.app import dashboard_state
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +350,13 @@ def run_flow(
 
     # Evaluation function for MCTS runner
     def evaluate_fn(candidate, opponents):
-        return evaluator.evaluate(candidate, opponents)
+        result = evaluator.evaluate(candidate, opponents)
+        # Push game PGNs to dashboard for the live game viewer
+        if result.game_results:
+            dashboard_state.add_games(
+                [gr.model_dump() for gr in result.game_results]
+            )
+        return result
 
     # Set up and run MCTS
     runner = MCTSRunner(
